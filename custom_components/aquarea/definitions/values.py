@@ -579,7 +579,8 @@ def read_temp(value: str) -> Optional[Any]:
 
 def read_stats_json(field_name: str, json_doc: str) -> Optional[float]:
     field_value = json.loads(json_doc).get(field_name, None)
-    if field_value:
+    # Numeric zero is a valid statistic, not a missing value.
+    if field_value or type(field_value) in (int, float):
         return float(field_value)
     return None
 
@@ -599,6 +600,6 @@ def read_board_type(json_doc: str) -> Optional[str]:
 
 
 def ms_to_secs(value: Optional[float]) -> Optional[float]:
-    if value:
+    if value or type(value) in (int, float):
         return value / 1000
     return None
