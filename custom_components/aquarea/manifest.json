@@ -19,5 +19,5 @@
   "mqtt": [
     "+/main/Heatpump_State"
   ],
-  "version": "2.15.1"
+  "version": "2.16.0"
 }
