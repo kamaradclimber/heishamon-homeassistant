@@ -155,7 +155,7 @@ async def test_set_temperature_sends_celsius(hass, mqtt_callbacks, fahrenheit, d
             ),
         ):
             await hass.data[CLIMATE_COMPONENT].async_add_entities([entity])
-        publish_path = "custom_components.aquarea.climate.async_publish"
+        publish_path = "custom_components.aquarea.retry_mixin.async_publish"
         target_topic = "main/Z1_Heat_Request_Temp"
         command_topic = "test/commands/SetZ1HeatRequestTemperature"
         native_target = 30
@@ -168,7 +168,7 @@ async def test_set_temperature_sends_celsius(hass, mqtt_callbacks, fahrenheit, d
             HeishaMonDHW, "device_info", new_callable=PropertyMock, return_value=None
         ):
             await hass.data[WATER_HEATER_COMPONENT].async_add_entities([entity])
-        publish_path = "custom_components.aquarea.water_heater.async_publish"
+        publish_path = "custom_components.aquarea.retry_mixin.async_publish"
         target_topic = "main/DHW_Target_Temp"
         command_topic = "test/commands/SetDHWTemp"
         native_target = 50
@@ -184,6 +184,9 @@ async def test_set_temperature_sends_celsius(hass, mqtt_callbacks, fahrenheit, d
         assert publish.await_count == 1
         assert publish.await_args.args[1] == command_topic
         assert float(publish.await_args.args[2]) == native_target
-        assert entity._pending_command is not None
-        send(mqtt_callbacks, target_topic, native_target)
+        # Before this entity has received a state report, retries cannot be
+        # confirmed and should not be scheduled. The command is sent once.
         assert entity._pending_command is None
+        assert entity.command_state["status"] == "optimistic"
+        send(mqtt_callbacks, target_topic, native_target)
+        assert entity.command_state["status"] == "confirmed"

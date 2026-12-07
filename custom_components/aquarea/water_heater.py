@@ -9,7 +9,6 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import slugify
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.client import async_publish
 
 from homeassistant.components.water_heater import (
     WaterHeaterEntity,
@@ -25,7 +24,7 @@ from homeassistant.components.water_heater import WaterHeaterEntityDescription
 from .definitions.values import OperatingMode
 from . import build_device_info
 from .const import DeviceType
-from .retry_mixin import CommandRetryMixin
+from .retry_mixin import CommandRetryMixin, MQTTCommand
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,6 +61,7 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
 
     # Before HA 2026.11 the water heater platform reads the non-native properties.
     if not hasattr(WaterHeaterEntity, "native_temperature_unit"):
+
         @property
         def temperature_unit(self) -> str:
             return self._attr_native_temperature_unit
@@ -134,49 +134,19 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
         )  # Initialize to empty mode until MQTT updates arrive
         self._heatpump_state: bool | None = None
 
-    async def _set_heatpump_state(self, should_be_on: bool) -> None:
-        payload = "1" if should_be_on else "0"
-        expected_state = should_be_on
-        for attempt in range(1, 4):
-            _LOGGER.debug(
-                f"[DHW] Sending heatpump {'ON' if should_be_on else 'OFF'} command (attempt {attempt}/3)"
-            )
-            await async_publish(
-                self.hass,
-                f"{self.discovery_prefix}commands/SetHeatpump",
-                payload,
-                0,
-                False,
-                "utf-8",
-            )
-            await asyncio.sleep(1.0)
-            if self._heatpump_state is expected_state:
-                _LOGGER.debug(
-                    f"[DHW] Heatpump {'ON' if should_be_on else 'OFF'} confirmed by MQTT state (attempt {attempt}/3)"
-                )
-                return
-        _LOGGER.warning(
-            f"[DHW] Heatpump {'ON' if should_be_on else 'OFF'} not confirmed after 3 attempts"
-        )
-
     async def async_set_temperature(self, **kwargs) -> None:
         temperature = kwargs.get("temperature")
         _LOGGER.debug(f"Changing {self.name} target temperature to {temperature})")
         payload = str(temperature)
+        self._attr_native_target_temperature = float(temperature)
         self.update_temperature_bounds()  # optimistic update
-        await async_publish(
-            self.hass,
-            f"{self.discovery_prefix}commands/SetDHWTemp",
-            payload,
-            0,
-            False,
-            "utf-8",
-        )
-
-        # Register command for retry if not confirmed
-        await self.register_command(
-            expected_value=temperature,
-            retry_callback=lambda: self.async_set_temperature(temperature=temperature),
+        self.async_write_ha_state()
+        await self.async_send_command(
+            expected_value=float(temperature),
+            state_key=f"{self.discovery_prefix}main/DHW_Target_Temp",
+            commands=MQTTCommand(
+                f"{self.discovery_prefix}commands/SetDHWTemp", payload
+            ),
             tolerance=0.1,
         )
 
@@ -213,7 +183,9 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
 
     def update_temperature_bounds(self) -> None:
         if self._attr_native_target_temperature is not None:
-            self._attr_native_target_temperature_high = self._attr_native_target_temperature
+            self._attr_native_target_temperature_high = (
+                self._attr_native_target_temperature
+            )
             self._attr_native_target_temperature_low = (
                 self._heat_delta + self._attr_native_target_temperature
             )
@@ -236,11 +208,12 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
         @callback
         def target_temperature_message_received(message):
             target_temperature = float(message.payload)
+            if not self.verify_command_confirmation(
+                target_temperature, f"{self.discovery_prefix}main/DHW_Target_Temp"
+            ):
+                return
             self._attr_native_target_temperature = target_temperature
-            self.update_temperature_bounds()  # optimistic update
-
-            # Verify if this confirms a pending command
-            self.verify_command_confirmation(target_temperature)
+            self.update_temperature_bounds()
 
             found = False
             for state_name, values in HeishaMonDHW.operation_modes_temps.items():
@@ -289,9 +262,10 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
                     f"[DHW] Operating mode received via MQTT unchanged: {self._operating_mode}"
                 )
 
-            # Verify if this confirms a pending command (for turn_on/turn_off)
+            # The operation mode report is authoritative for whether DHW is on.
             dhw_is_on = bool(self._operating_mode & OperatingMode.DHW)
-            self.verify_command_confirmation(dhw_is_on)
+            if not self.verify_command_confirmation(dhw_is_on, "dhw_enabled"):
+                return
 
             if self._heatpump_state is False:
                 _LOGGER.debug("Heatpump main power is off, forcing DHW to off")
@@ -329,7 +303,8 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
                     f"[DHW] Heatpump state received via MQTT unchanged: {'ON' if self._heatpump_state else 'OFF'}"
                 )
             if self._heatpump_state is False:
-                self.verify_command_confirmation(False)
+                if not self.verify_command_confirmation(False, "dhw_enabled"):
+                    return
                 self._attr_current_operation = STATE_OFF
             self.async_write_ha_state()
 
@@ -345,81 +320,80 @@ class HeishaMonDHW(CommandRetryMixin, WaterHeaterEntity):
         dhw_is_on = bool(self._operating_mode & OperatingMode.DHW)
         if dhw_is_on and self._heatpump_state is not False:
             _LOGGER.debug("[DHW] DHW is already ON, nothing to do")
-            self.verify_command_confirmation(True)
             return
-
-        # Register command before sending MQTT commands to avoid missing fast confirmations.
-        await self.register_command(
-            expected_value=True,
-            retry_callback=lambda: self.async_turn_on(),
-        )
 
         system_is_off = (
             self._operating_mode == OperatingMode(0) or self._heatpump_state is False
         )
-
-        # If system appears off, turn on main power first
+        commands: list[MQTTCommand] = []
         if system_is_off:
             _LOGGER.debug("[DHW] System appears off, turning on main power first")
-            await self._set_heatpump_state(True)
-
-        # When system is off, force only requested mode (no derivation from stale state).
-        if system_is_off:
+            commands.append(
+                MQTTCommand(
+                    f"{self.discovery_prefix}commands/SetHeatpump", "1", delay_after=1.0
+                )
+            )
             new_operating_mode = OperatingMode.DHW
         else:
             new_operating_mode = self._operating_mode | OperatingMode.DHW
         _LOGGER.debug(f"[DHW] Setting operating mode to {new_operating_mode}")
-        await async_publish(
-            self.hass,
-            f"{self.discovery_prefix}commands/SetOperationMode",
-            new_operating_mode.to_mqtt(),
-            0,
-            False,
-            "utf-8",
+        commands.append(
+            MQTTCommand(
+                f"{self.discovery_prefix}commands/SetOperationMode",
+                new_operating_mode.to_mqtt(),
+            )
         )
-        # Optimistically update operating mode
-        self._operating_mode = new_operating_mode
+        self._attr_current_operation = (
+            self._desired_current_operation
+            if self._desired_current_operation != STATE_OFF
+            else STATE_ECO
+        )
+        self._desired_current_operation = self._attr_current_operation
+        self.async_write_ha_state()
+        await self.async_send_command(
+            expected_value=True,
+            state_key="dhw_enabled",
+            commands=commands,
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         _LOGGER.debug("[DHW] Turn OFF requested")
         dhw_is_on = bool(self._operating_mode & OperatingMode.DHW)
         if not dhw_is_on or self._heatpump_state is False:
             _LOGGER.debug("[DHW] DHW is already OFF, nothing to do")
-            self.verify_command_confirmation(False)
             return
-
-        # Register command before sending MQTT commands to avoid missing fast confirmations.
-        await self.register_command(
-            expected_value=False,
-            retry_callback=lambda: self.async_turn_off(),
-        )
 
         new_operating_mode = self._operating_mode & ~OperatingMode.DHW
 
         # Check if removing DHW leaves no valid mode (this happens when current mode is "DHW only")
         if new_operating_mode == OperatingMode(0):
-            # Turn off the entire system via main power switch
             _LOGGER.debug(
                 "[DHW] Turning off DHW would leave no valid mode, turning off main power"
             )
-            await self._set_heatpump_state(False)
-            # Optimistically update operating mode
-            self._operating_mode = OperatingMode(0)
-            self._heatpump_state = False
+            commands = [
+                MQTTCommand(f"{self.discovery_prefix}commands/SetHeatpump", "0")
+            ]
         else:
-            # Normal case: just remove DHW from the mode
             _LOGGER.debug(f"[DHW] Setting operating mode to {new_operating_mode}")
-            await async_publish(
-                self.hass,
-                f"{self.discovery_prefix}commands/SetOperationMode",
-                new_operating_mode.to_mqtt(),
-                0,
-                False,
-                "utf-8",
-            )
-            # Optimistically update operating mode
-            self._operating_mode = new_operating_mode
+            commands = [
+                MQTTCommand(
+                    f"{self.discovery_prefix}commands/SetOperationMode",
+                    new_operating_mode.to_mqtt(),
+                )
+            ]
+        self._attr_current_operation = STATE_OFF
+        self.async_write_ha_state()
+        await self.async_send_command(
+            expected_value=False,
+            state_key="dhw_enabled",
+            commands=commands,
+        )
 
     @property
     def device_info(self):
-        return build_device_info(self.hass, DeviceType.HEATPUMP, self.discovery_prefix, self.config_entry_entry_id)
+        return build_device_info(
+            self.hass,
+            DeviceType.HEATPUMP,
+            self.discovery_prefix,
+            self.config_entry_entry_id,
+        )

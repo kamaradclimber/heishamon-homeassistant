@@ -1,4 +1,5 @@
 """Ensure DHW mode change spaces out MQTT commands (#417)."""
+
 from unittest.mock import patch
 
 import pytest
@@ -11,7 +12,9 @@ from custom_components.aquarea.water_heater import HeishaMonDHW
 async def test_set_operation_mode_waits_between_commands(hass):
     from types import SimpleNamespace
 
-    config_entry = SimpleNamespace(entry_id="test", data={"discovery_prefix": "prefix/"})
+    config_entry = SimpleNamespace(
+        entry_id="test", data={"discovery_prefix": "prefix/"}
+    )
     description = SimpleNamespace(
         key="main/DHW_Target_Temp", has_entity_name=False, name="DHW"
     )
@@ -35,7 +38,7 @@ async def test_set_operation_mode_waits_between_commands(hass):
 
     entity.hass = None
     with patch(
-        "custom_components.aquarea.water_heater.async_publish", side_effect=fake_publish
+        "custom_components.aquarea.retry_mixin.async_publish", side_effect=fake_publish
     ):
         with patch("asyncio.sleep", side_effect=fake_sleep):
             await entity.async_set_operation_mode(STATE_ECO)
@@ -45,9 +48,13 @@ async def test_set_operation_mode_waits_between_commands(hass):
     await hass.async_block_till_done()
 
     # two commands sent: SetHeatpump (turn on) and SetDHWTemp
-    assert publishes == [
-        f"{entity.discovery_prefix}commands/SetHeatpump",
-        f"{entity.discovery_prefix}commands/SetOperationMode",
-        f"{entity.discovery_prefix}commands/SetDHWTemp",
-    ] or publishes[-1] == f"{entity.discovery_prefix}commands/SetDHWTemp"
+    assert (
+        publishes
+        == [
+            f"{entity.discovery_prefix}commands/SetHeatpump",
+            f"{entity.discovery_prefix}commands/SetOperationMode",
+            f"{entity.discovery_prefix}commands/SetDHWTemp",
+        ]
+        or publishes[-1] == f"{entity.discovery_prefix}commands/SetDHWTemp"
+    )
     assert 1.0 in sleeps

@@ -1,9 +1,9 @@
 """Support for HeishaMon controlled heatpumps through MQTT."""
+
 from __future__ import annotations
 import logging
 
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.client import async_publish
 from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -13,7 +13,7 @@ from homeassistant.util import slugify
 from .definitions.descriptions import HeishaMonNumberEntityDescription
 from .definitions.numbers import build_numbers
 from . import build_device_info
-from .retry_mixin import CommandRetryMixin
+from .retry_mixin import CommandRetryMixin, MQTTCommand
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,7 +73,7 @@ class HeishaMonMQTTNumber(CommandRetryMixin, NumberEntity):
         _LOGGER.debug(
             f"Changing {self.entity_description.name} to {value} (sent to {self.entity_description.command_topic})"
         )
-        # optimisticly change the value
+        # Keep the requested value visible while the pump processes the command.
         self._attr_native_value = value
         self.async_write_ha_state()
 
@@ -81,19 +81,16 @@ class HeishaMonMQTTNumber(CommandRetryMixin, NumberEntity):
             payload = self.entity_description.state_to_mqtt(value)
         else:
             payload = value
-        await async_publish(
-            self.hass,
-            self.entity_description.command_topic,
-            payload,
-            self.entity_description.qos,
-            self.entity_description.retain,
-            self.entity_description.encoding,
-        )
-
-        # Register command for retry if not confirmed
-        await self.register_command(
+        await self.async_send_command(
             expected_value=value,
-            retry_callback=lambda: self.async_set_native_value(value),
+            state_key=self.entity_description.key,
+            commands=MQTTCommand(
+                self.entity_description.command_topic,
+                payload,
+                self.entity_description.qos,
+                self.entity_description.retain,
+                self.entity_description.encoding,
+            ),
             tolerance=0.1,
         )
 
@@ -108,13 +105,14 @@ class HeishaMonMQTTNumber(CommandRetryMixin, NumberEntity):
         def message_received(message):
             """Handle new MQTT messages."""
             if self.entity_description.state is not None:
-                self._attr_native_value = self.entity_description.state(message.payload)
+                value = self.entity_description.state(message.payload)
             else:
-                self._attr_native_value = message.payload
+                value = message.payload
 
-            # Verify if this confirms a pending command
-            self.verify_command_confirmation(self._attr_native_value)
-
+            # Verify before replacing optimistic state; stale echoes are ignored.
+            if not self.verify_command_confirmation(value, self.entity_description.key):
+                return
+            self._attr_native_value = value
             self.async_write_ha_state()
 
             if self.entity_description.on_receive is not None:
@@ -128,4 +126,9 @@ class HeishaMonMQTTNumber(CommandRetryMixin, NumberEntity):
 
     @property
     def device_info(self):
-        return build_device_info(self.hass, self.entity_description.device, self.discovery_prefix, self.config_entry_entry_id)
+        return build_device_info(
+            self.hass,
+            self.entity_description.device,
+            self.discovery_prefix,
+            self.config_entry_entry_id,
+        )

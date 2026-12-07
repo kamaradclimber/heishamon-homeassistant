@@ -1,9 +1,9 @@
 """Support for HeishaMon controlled heatpumps through MQTT."""
+
 from __future__ import annotations
 import logging
 
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.client import async_publish
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -13,7 +13,7 @@ from homeassistant.util import slugify
 from .definitions.descriptions import HeishaMonSwitchEntityDescription
 from .definitions.switches import build_switches
 from . import build_device_info
-from .retry_mixin import CommandRetryMixin
+from .retry_mixin import CommandRetryMixin, MQTTCommand
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,42 +65,36 @@ class HeishaMonMQTTSwitch(CommandRetryMixin, SwitchEntity):
 
     async def async_turn_on(self) -> None:
         _LOGGER.info(f"Turning on heatpump {self.entity_description.name}")
-        await async_publish(
-            self.hass,
-            self.entity_description.command_topic,
-            self.entity_description.payload_on,
-            self.entity_description.qos,
-            self.entity_description.retain,
-            self.entity_description.encoding,
-        )
+        self._attr_is_on = True
         if self._optimistic:
-            self._state = True
             self.async_write_ha_state()
-
-        # Register command for retry if not confirmed
-        await self.register_command(
+        await self.async_send_command(
             expected_value=True,
-            retry_callback=lambda: self.async_turn_on(),
+            state_key=self.entity_description.key,
+            commands=MQTTCommand(
+                self.entity_description.command_topic,
+                self.entity_description.payload_on,
+                self.entity_description.qos,
+                self.entity_description.retain,
+                self.entity_description.encoding,
+            ),
         )
 
     async def async_turn_off(self) -> None:
         _LOGGER.info(f"Turning off heatpump {self.entity_description.name}")
-        await async_publish(
-            self.hass,
-            self.entity_description.command_topic,
-            self.entity_description.payload_off,
-            self.entity_description.qos,
-            self.entity_description.retain,
-            self.entity_description.encoding,
-        )
+        self._attr_is_on = False
         if self._optimistic:
-            self._state = False
             self.async_write_ha_state()
-
-        # Register command for retry if not confirmed
-        await self.register_command(
+        await self.async_send_command(
             expected_value=False,
-            retry_callback=lambda: self.async_turn_off(),
+            state_key=self.entity_description.key,
+            commands=MQTTCommand(
+                self.entity_description.command_topic,
+                self.entity_description.payload_off,
+                self.entity_description.qos,
+                self.entity_description.retain,
+                self.entity_description.encoding,
+            ),
         )
 
     async def async_added_to_hass(self) -> None:
@@ -110,17 +104,18 @@ class HeishaMonMQTTSwitch(CommandRetryMixin, SwitchEntity):
         def message_received(message):
             """Handle new MQTT messages."""
             if self.entity_description.state is not None:
-                self._attr_is_on = self.entity_description.state(message.payload)
+                is_on = self.entity_description.state(message.payload)
             else:
-                self._attr_is_on = message.payload
+                is_on = message.payload
 
-            # Verify if this confirms a pending command
-            self.verify_command_confirmation(self._attr_is_on)
-
+            # Verify before replacing optimistic state; stale echoes are ignored.
+            if not self.verify_command_confirmation(is_on, self.entity_description.key):
+                return
+            self._attr_is_on = is_on
             self.async_write_ha_state()
             if self.entity_description.on_receive is not None:
                 self.entity_description.on_receive(
-                    self.hass, self, self.config_entry_entry_id, self._attr_is_on
+                    self.hass, self, self.config_entry_entry_id, is_on
                 )
 
         await mqtt.async_subscribe(
@@ -129,4 +124,9 @@ class HeishaMonMQTTSwitch(CommandRetryMixin, SwitchEntity):
 
     @property
     def device_info(self):
-        return build_device_info(self.hass, self.entity_description.device, self.discovery_prefix, self.config_entry_entry_id)
+        return build_device_info(
+            self.hass,
+            self.entity_description.device,
+            self.discovery_prefix,
+            self.config_entry_entry_id,
+        )

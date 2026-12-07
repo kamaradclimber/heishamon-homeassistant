@@ -1,12 +1,11 @@
 """Support for HeishaMon controlled heatpumps through MQTT."""
+
 from __future__ import annotations
-import asyncio
 import logging
 from dataclasses import dataclass
 from enum import Enum, Flag, auto
 
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.client import async_publish
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
 from homeassistant.config_entries import ConfigEntry
@@ -19,7 +18,7 @@ from homeassistant.components.climate import ClimateEntityDescription
 from .definitions.values import OperatingMode
 from . import build_device_info
 from .const import DeviceType
-from .retry_mixin import CommandRetryMixin
+from .retry_mixin import CommandRetryMixin, MQTTCommand
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -72,14 +71,18 @@ async def async_setup_entry(
         name="Aquarea Zone 1 climate",
         zone_id=1,
     )
-    zone1_climate_heating = HeishaMonZoneClimate(hass, description_zone1_heating, config_entry, True)
+    zone1_climate_heating = HeishaMonZoneClimate(
+        hass, description_zone1_heating, config_entry, True
+    )
     # this entity is supposed to be temporary until we can implement a unified climate component without bug
     description_zone1_cooling = ZoneClimateEntityDescription(
         key=f"{discovery_prefix}main/Z1_Temp_Cooling",
         name="Aquarea Zone 1 climate Cooling",
         zone_id=1,
     )
-    zone1_climate_cooling = HeishaMonZoneClimate(hass, description_zone1_cooling, config_entry, False)
+    zone1_climate_cooling = HeishaMonZoneClimate(
+        hass, description_zone1_cooling, config_entry, False
+    )
     description_zone2_heating = ZoneClimateEntityDescription(
         name="Aquarea Zone 2 climate",
         key=f"{discovery_prefix}main/Z2_Temp",
@@ -91,14 +94,26 @@ async def async_setup_entry(
         key=f"{discovery_prefix}main/Z2_Temp_Cooling",
         zone_id=2,
     )
-    zone2_climate_heating = HeishaMonZoneClimate(hass, description_zone2_heating, config_entry, True)
-    zone2_climate_cooling = HeishaMonZoneClimate(hass, description_zone2_cooling, config_entry, False)
-    async_add_entities([zone1_climate_heating, zone2_climate_heating, zone1_climate_cooling, zone2_climate_cooling])
+    zone2_climate_heating = HeishaMonZoneClimate(
+        hass, description_zone2_heating, config_entry, True
+    )
+    zone2_climate_cooling = HeishaMonZoneClimate(
+        hass, description_zone2_cooling, config_entry, False
+    )
+    async_add_entities(
+        [
+            zone1_climate_heating,
+            zone2_climate_heating,
+            zone1_climate_cooling,
+            zone2_climate_cooling,
+        ]
+    )
 
 
 @dataclass
 class ZoneClimateEntityDescription(ClimateEntityDescription):
     zone_id: int = 1
+
 
 # preparing ZoneSensorMode to handle sensor setting per zone (TOP111 and TOP112)
 # currently not used as ZoneSensorMode change will result directly in ZoneClimateMode change
@@ -108,16 +123,19 @@ class ZoneSensorMode(Enum):
     INTERNAL = 2
     THERMISTOR = 3
 
+
 class ZoneClimateMode(Enum):
     COMPENSATION = 1
     DIRECT = 2
 
+
 # ZoneTemperatureMode is outcome of ZoneSensorMode and ZoneClimateMode
 class ZoneTemperatureMode(Enum):
     COMPENSATION = 1  # driving the temp of water by comp curve (-5:5 deg C)
-    DIRECT = 2  # driving the temp of water directly (20:55 deg C) 
+    DIRECT = 2  # driving the temp of water directly (20:55 deg C)
     ROOM = 3  # ROOM temperature is the driver, you set it directly from 10:30 deg C
     NAN = 4  # if external thermostat is choosen you cannot drive the temperature at all
+
 
 class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
     """Representation of a HeishaMon climate entity that is updated via MQTT."""
@@ -127,6 +145,7 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
 
     # Before HA 2026.11 the climate platform reads the non-native properties.
     if not hasattr(ClimateEntity, "native_temperature_unit"):
+
         @property
         def temperature_unit(self) -> str:
             return self._attr_native_temperature_unit
@@ -166,7 +185,11 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
 
         self._attr_native_temperature_unit = "°C"
         self._enable_turn_on_off_backwards_compatibility = False
-        self._attr_supported_features = ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
+        self._attr_supported_features = (
+            ClimateEntityFeature.TARGET_TEMPERATURE
+            | ClimateEntityFeature.TURN_OFF
+            | ClimateEntityFeature.TURN_ON
+        )
         if self.heater:
             self._attr_hvac_modes = [HVACMode.HEAT, HVACMode.OFF]
         else:
@@ -229,36 +252,15 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
         else:
             return "[COOL]"
 
-    async def _set_heatpump_state(self, should_be_on: bool) -> None:
-        payload = "1" if should_be_on else "0"
-        expected_state = should_be_on
-        for attempt in range(1, 4):
-            _LOGGER.debug(
-                f"{self._climate_type()} Sending heatpump {'ON' if should_be_on else 'OFF'} command (attempt {attempt}/3)"
-            )
-            await async_publish(
-                self.hass,
-                f"{self.discovery_prefix}commands/SetHeatpump",
-                payload,
-                0,
-                False,
-                "utf-8",
-            )
-            await asyncio.sleep(1.0)
-            if self._heatpump_state is expected_state:
-                _LOGGER.debug(
-                    f"{self._climate_type()} Heatpump {'ON' if should_be_on else 'OFF'} confirmed by MQTT state (attempt {attempt}/3)"
-                )
-                return
-        _LOGGER.warning(
-            f"{self._climate_type()} Heatpump {'ON' if should_be_on else 'OFF'} not confirmed after 3 attempts"
-        )
-
     def change_mode(self, mode: ZoneTemperatureMode, initialization: bool = False):
         if self._mode == mode:
-            _LOGGER.debug(f"{self._climate_type()} Enforcing mode to {mode} for zone {self.zone_id}")
+            _LOGGER.debug(
+                f"{self._climate_type()} Enforcing mode to {mode} for zone {self.zone_id}"
+            )
         else:
-            _LOGGER.info(f"{self._climate_type()} Changing mode to {mode} for zone {self.zone_id}")
+            _LOGGER.info(
+                f"{self._climate_type()} Changing mode to {mode} for zone {self.zone_id}"
+            )
         self._mode = mode
         if mode == ZoneTemperatureMode.COMPENSATION:
             self._attr_min_temp = -5
@@ -280,8 +282,8 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 self._attr_min_temp = 18
                 self._attr_max_temp = 28
             self._attr_target_temperature_step = 1
-#        else: # mode == ZoneTemperatureMode.NAN
-            # TODO: disable widget as external thermostat is driving
+        #        else: # mode == ZoneTemperatureMode.NAN
+        # TODO: disable widget as external thermostat is driving
         if not initialization:
             # during initialization we cannot write HA state because entities are not registered yet.
             # Otherwise it triggers https://github.com/kamaradclimber/heishamon-homeassistant/issues/47
@@ -312,32 +314,28 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 f"{self._climate_type()} Changing {self.name} target room temperature to {temperature} for zone {self.zone_id}"
             )
         elif self._mode == ZoneTemperatureMode.NAN:
-            _LOGGER.warn(f"{self._climate_type()} Changing {self.name} target temperature is not allowed for zone {self.zone_id} (external thermostat)")
+            _LOGGER.warn(
+                f"{self._climate_type()} Changing {self.name} target temperature is not allowed for zone {self.zone_id} (external thermostat)"
+            )
             return
         else:
             raise Exception(f"Unknown climate mode: {self._mode}")
         payload = str(temperature)
-
         _LOGGER.debug(
             f"{self._climate_type()} sending {payload} as temperature command for zone {self.zone_id}"
         )
         if self.heater:
-            topic = f"{self.discovery_prefix}commands/SetZ{self.zone_id}HeatRequestTemperature"
+            command_topic = f"{self.discovery_prefix}commands/SetZ{self.zone_id}HeatRequestTemperature"
+            state_key = f"{self.discovery_prefix}main/Z{self.zone_id}_Heat_Request_Temp"
         else:
-            topic = f"{self.discovery_prefix}commands/SetZ{self.zone_id}CoolRequestTemperature"
-        await async_publish(
-            self.hass,
-            topic,
-            payload,
-            0,
-            False,
-            "utf-8",
-        )
-
-        # Register command for retry if not confirmed
-        await self.register_command(
-            expected_value=temperature,
-            retry_callback=lambda: self.async_set_temperature(temperature=temperature),
+            command_topic = f"{self.discovery_prefix}commands/SetZ{self.zone_id}CoolRequestTemperature"
+            state_key = f"{self.discovery_prefix}main/Z{self.zone_id}_Cool_Request_Temp"
+        self._attr_native_target_temperature = float(temperature)
+        self.async_write_ha_state()
+        await self.async_send_command(
+            expected_value=float(temperature),
+            state_key=state_key,
+            commands=MQTTCommand(command_topic, payload),
             tolerance=0.1,
         )
 
@@ -352,10 +350,11 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
             self._mode = ZoneTemperatureMode(stored_values["zone_temperature_mode"])
             self.change_mode(self._mode)
             if self._mode == ZoneTemperatureMode.NAN:
-                self._attr_supported_features = ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
+                self._attr_supported_features = (
+                    ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
+                )
         else:
             self.change_mode(ZoneTemperatureMode.DIRECT, initialization=True)
-
 
         # per zone handle of sensory type to drive mode of operation
         @callback
@@ -364,11 +363,13 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
             try:
                 sensor_mode = ZoneSensorMode(int(message.payload))
             except ValueError:
-                _LOGGER.error(f"{self._climate_type()} Sensor mode value {message.payload} is not a valid value")
+                _LOGGER.error(
+                    f"{self._climate_type()} Sensor mode value {message.payload} is not a valid value"
+                )
                 assert False
-            if sensor_mode != self._sensor_mode: # if sensor mode was changed
-                self._sensor_mode = sensor_mode     # updated it
-                self.evaluate_temperature_mode()    # and trigger temp eval
+            if sensor_mode != self._sensor_mode:  # if sensor mode was changed
+                self._sensor_mode = sensor_mode  # updated it
+                self.evaluate_temperature_mode()  # and trigger temp eval
 
         await mqtt.async_subscribe(
             self.hass,
@@ -385,9 +386,10 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 climate_mode = ZoneClimateMode.DIRECT
             else:
                 assert False, f"Climate Mode received is not a known value"
-            if climate_mode != self._climate_mode: # if climate mode was changed
-                self._climate_mode = climate_mode   # updated it
-                self.evaluate_temperature_mode()    # and trigger temp eval
+            if climate_mode != self._climate_mode:  # if climate mode was changed
+                self._climate_mode = climate_mode  # updated it
+                self.evaluate_temperature_mode()  # and trigger temp eval
+
         if self.heater:
             topic = f"{self.discovery_prefix}main/Heating_Mode"
         else:
@@ -414,18 +416,26 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
         @callback
         def target_temperature_message_received(message):
             target_temperature = float(message.payload)
+            state_key = f"{self.discovery_prefix}main/Z{self.zone_id}_{'Heat' if self.heater else 'Cool'}_Request_Temp"
+            if not self.verify_command_confirmation(target_temperature, state_key):
+                return
             self._attr_native_target_temperature = target_temperature
             _LOGGER.debug(
                 f"{self._climate_type()} Received target temperature for {self.zone_id}: {target_temperature}"
             )
             if not self._mode_guessed:
-                if self._attr_min_temp != self.UNDEFINED_VALUE and self._attr_max_temp != self.UNDEFINED_VALUE:
-                    if target_temperature < self._attr_min_temp or target_temperature > self._attr_max_temp:
+                if (
+                    self._attr_min_temp != self.UNDEFINED_VALUE
+                    and self._attr_max_temp != self.UNDEFINED_VALUE
+                ):
+                    if (
+                        target_temperature < self._attr_min_temp
+                        or target_temperature > self._attr_max_temp
+                    ):
                         # when reaching that point, maybe we should set a wider range to avoid blocking user?
-                        _LOGGER.warn(f"{self._climate_type()} Target temperature is not within expected range, this is suspicious. {target_temperature} should be within [{self._attr_min_temp},{self._attr_max_temp}]")
-
-            # Verify if this confirms a pending command
-            self.verify_command_confirmation(target_temperature)
+                        _LOGGER.warn(
+                            f"{self._climate_type()} Target temperature is not within expected range, this is suspicious. {target_temperature} should be within [{self._attr_min_temp},{self._attr_max_temp}]"
+                        )
 
             self.async_write_ha_state()
 
@@ -465,11 +475,15 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 self._zone_state = ZoneState.from_mqtt(message.payload)
             elif message.topic == f"{self.discovery_prefix}main/Operating_Mode_State":
                 self._operating_mode = OperatingMode.from_mqtt(message.payload)
-            self._attr_hvac_mode = guess_hvac_mode()
+            reported_hvac_mode = guess_hvac_mode()
 
-            # Verify if this confirms a pending HVAC mode change command
-            self.verify_command_confirmation(self._attr_hvac_mode)
-
+            # The mode is derived from the incoming MQTT state. Verify before
+            # publishing it to HA so stale reports cannot undo an optimistic mode.
+            if not self.verify_command_confirmation(
+                reported_hvac_mode, "climate_hvac_mode"
+            ):
+                return
+            self._attr_hvac_mode = reported_hvac_mode
             self.async_write_ha_state()
 
         await mqtt.async_subscribe(
@@ -500,8 +514,12 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                     f"{self._climate_type()} Heatpump state received via MQTT unchanged: "
                     f"{'ON' if self._heatpump_state else 'OFF'}"
                 )
-            self._attr_hvac_mode = guess_hvac_mode()
-            self.verify_command_confirmation(self._attr_hvac_mode)
+            reported_hvac_mode = guess_hvac_mode()
+            if not self.verify_command_confirmation(
+                reported_hvac_mode, "climate_hvac_mode"
+            ):
+                return
+            self._attr_hvac_mode = reported_hvac_mode
             self.async_write_ha_state()
 
         await mqtt.async_subscribe(
@@ -512,25 +530,29 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
         )
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        _LOGGER.debug(f"{self._climate_type()} Requested HVAC mode change to {hvac_mode} for zone {self.zone_id}")
+        _LOGGER.debug(
+            f"{self._climate_type()} Requested HVAC mode change to {hvac_mode} for zone {self.zone_id}"
+        )
         if hvac_mode == self._attr_hvac_mode:
             _LOGGER.debug(
                 f"{self._climate_type()} HVAC mode for zone {self.zone_id} is already {hvac_mode}, nothing to do"
             )
-            self.verify_command_confirmation(hvac_mode)
             return
 
-        # Register command before sending MQTT commands to avoid missing fast confirmations.
-        await self.register_command(
-            expected_value=hvac_mode,
-            retry_callback=lambda: self.async_set_hvac_mode(hvac_mode),
+        system_is_off = (
+            self._operating_mode == OperatingMode(0) or self._heatpump_state is False
         )
 
-        system_is_off = self._operating_mode == OperatingMode(0) or self._heatpump_state is False
-
+        commands: list[MQTTCommand] = []
         if hvac_mode == HVACMode.HEAT:
             if system_is_off:
-                await self._set_heatpump_state(True)
+                commands.append(
+                    MQTTCommand(
+                        f"{self.discovery_prefix}commands/SetHeatpump",
+                        "1",
+                        delay_after=1.0,
+                    )
+                )
                 new_zone_state = ZoneState.from_id(self.zone_id)
                 new_operating_mode = OperatingMode.HEAT
             else:
@@ -538,7 +560,13 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 new_operating_mode = self._operating_mode | OperatingMode.HEAT
         elif hvac_mode == HVACMode.COOL:
             if system_is_off:
-                await self._set_heatpump_state(True)
+                commands.append(
+                    MQTTCommand(
+                        f"{self.discovery_prefix}commands/SetHeatpump",
+                        "1",
+                        delay_after=1.0,
+                    )
+                )
                 new_zone_state = ZoneState.from_id(self.zone_id)
                 new_operating_mode = OperatingMode.COOL
             else:
@@ -557,38 +585,45 @@ class HeishaMonZoneClimate(CommandRetryMixin, ClimateEntity):
                 f"Mode {hvac_mode} has not been implemented by this entity"
             )
         if new_operating_mode == OperatingMode(0):
-            _LOGGER.debug(f"{self._climate_type()} Turning off main heatpump power after disabling last active mode")
-            await self._set_heatpump_state(False)
+            _LOGGER.debug(
+                f"{self._climate_type()} Turning off main heatpump power after disabling last active mode"
+            )
+            commands.append(
+                MQTTCommand(f"{self.discovery_prefix}commands/SetHeatpump", "0")
+            )
         elif new_operating_mode != self._operating_mode:
             _LOGGER.debug(
                 f"{self._climate_type()} Setting operation mode {new_operating_mode} for zone {self.zone_id}"
             )
-            await async_publish(
-                self.hass,
-                f"{self.discovery_prefix}commands/SetOperationMode",
-                new_operating_mode.to_mqtt(),
-                0,
-                False,
-                "utf-8",
+            commands.append(
+                MQTTCommand(
+                    f"{self.discovery_prefix}commands/SetOperationMode",
+                    new_operating_mode.to_mqtt(),
+                )
             )
         if new_zone_state not in [self._zone_state, ZoneState(0)]:
             _LOGGER.debug(
                 f"{self._climate_type()} Setting operation mode {new_zone_state} for zone {self.zone_id}"
             )
-            await async_publish(
-                self.hass,
-                f"{self.discovery_prefix}commands/SetZones",
-                new_zone_state.to_mqtt(),
-                0,
-                False,
-                "utf-8",
+            commands.append(
+                MQTTCommand(
+                    f"{self.discovery_prefix}commands/SetZones",
+                    new_zone_state.to_mqtt(),
+                )
             )
-        self._operating_mode = new_operating_mode
-        if new_operating_mode == OperatingMode(0):
-            self._heatpump_state = False
-        self._attr_hvac_mode = hvac_mode  # let's be optimistic
+        self._attr_hvac_mode = hvac_mode  # optimistic until a fresh MQTT state arrives
         self.async_write_ha_state()
+        await self.async_send_command(
+            expected_value=hvac_mode,
+            state_key="climate_hvac_mode",
+            commands=commands,
+        )
 
     @property
     def device_info(self):
-        return build_device_info(self.hass, DeviceType.HEATPUMP, self.discovery_prefix, self.config_entry_entry_id)
+        return build_device_info(
+            self.hass,
+            DeviceType.HEATPUMP,
+            self.discovery_prefix,
+            self.config_entry_entry_id,
+        )

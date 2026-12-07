@@ -1,11 +1,11 @@
 """Support for HeishaMon controlled heatpumps through MQTT."""
+
 from __future__ import annotations
 import logging
 import aiohttp
 import asyncio
 
 from homeassistant.components import mqtt
-from homeassistant.components.mqtt.client import async_publish
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -19,6 +19,7 @@ from .definitions.descriptions import HeishaMonButtonEntityDescription
 from .const import DOMAIN, DeviceType
 from .model_catalog import ModelCatalog, ModelRefreshError
 from . import build_device_info
+from .retry_mixin import CommandRetryMixin, MQTTCommand
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class RefreshHeatpumpModelsButton(ButtonEntity):
         )
 
 
-class HeishaMonMQTTButton(ButtonEntity):
+class HeishaMonMQTTButton(CommandRetryMixin, ButtonEntity):
     """Representation of a HeishaMon switch that is updated via MQTT."""
 
     entity_description: HeishaMonButtonEntityDescription
@@ -92,6 +93,7 @@ class HeishaMonMQTTButton(ButtonEntity):
         config_entry: ConfigEntry,
     ) -> None:
         """Initialize the button."""
+        super().__init__()
         self.entity_description = description
         self.config_entry_entry_id = config_entry.entry_id
         self.hass = hass
@@ -110,20 +112,23 @@ class HeishaMonMQTTButton(ButtonEntity):
         if self.entity_description.command_topic != "void/topic":
             # regular code path
             _LOGGER.info(f"Triggering on heatpump {self.entity_description.name}")
-            await async_publish(
-                self.hass,
-                self.entity_description.command_topic,
-                self.entity_description.payload,
-                self.entity_description.qos,
-                self.entity_description.retain,
-                self.entity_description.encoding,
+            await self.async_send_unconfirmed_command(
+                MQTTCommand(
+                    self.entity_description.command_topic,
+                    self.entity_description.payload,
+                    self.entity_description.qos,
+                    self.entity_description.retain,
+                    self.entity_description.encoding,
+                )
             )
             return
 
         # alternative code path for reboot management (which does not use mqtt message)
         while self._inner_state is None:
-                _LOGGER.warn("Waiting for an mqtt message to get the ip address of heishamon")
-                await asyncio.sleep(1)
+            _LOGGER.warn(
+                "Waiting for an mqtt message to get the ip address of heishamon"
+            )
+            await asyncio.sleep(1)
         _LOGGER.info(f"Pressing on heatpump {self.entity_description.name}")
         async with aiohttp.ClientSession() as session:
             url = f"http://{self._inner_state}/reboot"
@@ -136,7 +141,6 @@ class HeishaMonMQTTButton(ButtonEntity):
             await resp.text()
             _LOGGER.info("Successfully triggered heishamon reboot")
             return None
-
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to MQTT events."""
@@ -161,4 +165,9 @@ class HeishaMonMQTTButton(ButtonEntity):
 
     @property
     def device_info(self):
-        return build_device_info(self.hass, self.entity_description.device, self.discovery_prefix, self.config_entry_entry_id)
+        return build_device_info(
+            self.hass,
+            self.entity_description.device,
+            self.discovery_prefix,
+            self.config_entry_entry_id,
+        )
