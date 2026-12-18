@@ -134,3 +134,26 @@ async def test_unrelated_report_does_not_confirm_optimistic_command():
         entity.verify_command_confirmation(True, "other-register")
 
     assert entity.command_state["status"] == "optimistic"
+
+
+@pytest.mark.asyncio
+async def test_reverting_while_command_in_flight_still_publishes_revert():
+    entity = FakeCommandEntity()
+    entity.verify_command_confirmation(31, "register")
+    publish = AsyncMock()
+
+    with patch("custom_components.aquarea.retry_mixin.async_publish", publish):
+        await entity.async_send_command(
+            32, "register", MQTTCommand("commands/set", "32")
+        )
+        await entity.async_send_command(
+            31, "register", MQTTCommand("commands/set", "31")
+        )
+
+        assert [call.args[2] for call in publish.await_args_list] == ["32", "31"]
+        assert entity.command_state["status"] == "pending"
+        assert entity.verify_command_confirmation(32, "register") is False
+        assert entity.verify_command_confirmation(31, "register") is True
+
+    assert entity.command_state["status"] == "confirmed"
+    assert entity.command_state["desired"] == 31
