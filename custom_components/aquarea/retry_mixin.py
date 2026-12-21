@@ -116,8 +116,12 @@ class CommandRetryMixin:
             return
 
         previous_value = self._reported_command_values.get(state_key)
-        if state_key in self._reported_command_values and self._values_match(
-            previous_value, expected_value, tolerance
+
+        # An in-flight command may still land after the last report.
+        if (
+            state_key not in self._pending_commands
+            and state_key in self._reported_command_values
+            and self._values_match(previous_value, expected_value, tolerance)
         ):
             self._cancel_pending_command(state_key)
             self._desired_command_values[state_key] = expected_value
