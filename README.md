@@ -138,3 +138,5 @@ cards:
 ## Also look at
 
 https://github.com/waermewacht/integration is a great integration to provide in depth details about heatpump behavior, some health checks and allows to analyse heatpump performance. It detects heatpump using heishamon natively.
+
+https://github.com/Heronimonimo/HeishaOpt optimizes your heat pump: it plans when and how hard to heat, using the electricity price, the weather and a model of your house, and steers the heat pump through this integration.
