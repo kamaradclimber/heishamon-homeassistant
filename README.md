@@ -63,6 +63,8 @@ If you own Panasonic CZ-TAW1 module and have access to Panasonic smart cloud: us
 ⚠️ this integration and home-assistant-aquarea use the same subdirectory in `custom_components` so they cannot be installed via hacs at the same time.
 Uninstall one before installing the other.
 
+Another alternative is https://github.com/IoTLabs-pl/PanaProxy, a more recent project.
+
 ## UI
 
 When using compensation curves method, one can add a nice card to represent the values using [ploty](Plotly Graph Card)
